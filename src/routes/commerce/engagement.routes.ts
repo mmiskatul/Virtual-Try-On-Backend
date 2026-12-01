@@ -153,11 +153,7 @@ export async function commerceEngagementRoutes(app: FastifyInstance) {
 
   // Customer & Brand Self-Service Support Tickets (routed into Super Admin ticket queue)
   app.get('/api/v1/support/tickets', { preHandler: [authenticateToken] }, async (request: FastifyRequest) => {
-    const email = request.authUser!.email.toLowerCase();
-    const tenantId = request.tenant?.id;
-    const tickets = adminControlPlaneService
-      .listSupportTickets()
-      .filter((t) => t.requesterEmail.toLowerCase() === email || (tenantId && t.tenantId === tenantId));
+    const tickets = await adminControlPlaneService.listSupportTicketsForRequester(request.authUser!.email, request.tenant?.id);
     return okResponse({ tickets }, request.correlationId);
   });
 

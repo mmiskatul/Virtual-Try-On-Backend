@@ -11,6 +11,7 @@ import { billingCreditService } from '../billing/billing.service.js';
 import { catalogRepository } from '../catalog/catalog.repository.js';
 import { hasPermission } from '../rbac/rbac.catalog.js';
 import { memoryUserStatus } from './user_status.js';
+import { governanceStore, ticketStore, type TicketMessage } from './requests.store.js';
 
 export interface CmsContentDto {
   id: string;
@@ -73,7 +74,8 @@ export interface WebhookEndpointDto {
 
 export interface DataGovernanceDto {
   id: string;
-  tenantId: string;
+  /** Empty for a shopper who belongs to no shop, or when the shop has since been deleted. */
+  tenantId?: string;
   type: 'EXPORT' | 'DELETE';
   requester: string;
   status: 'PENDING_REVIEW' | 'IN_PROGRESS' | 'COMPLETED' | 'REJECTED';
@@ -184,10 +186,8 @@ const memoryFeatureFlags = new Map<string, FeatureFlagDto>([
   ],
 ]);
 
-const memoryTickets = new Map<string, SupportTicketDto>();
 const memoryRefunds = new Map<string, RefundRecordDto>();
 const memoryWebhooks = new Map<string, WebhookEndpointDto>();
-const memoryGovernance = new Map<string, DataGovernanceDto>();
 let platformSettings: Record<string, unknown> = {
   platformName: 'VTON Studio Enterprise',
   maintenanceMode: false,
@@ -534,7 +534,13 @@ export class AdminControlPlaneService {
   }
 
   public listSupportTickets() {
-    return Array.from(memoryTickets.values());
+    return ticketStore.list();
+  }
+
+  /** What a customer or brand may see: only their own tickets, without the staff's internal notes. */
+  public async listSupportTicketsForRequester(email: string, tenantId?: string): Promise<SupportTicketDto[]> {
+    const tickets = await ticketStore.list({ email, tenantId });
+    return tickets.map((t) => ({ ...t, messages: t.messages.filter((m) => !m.internal) }));
   }
 
   public async createSupportTicket(input: {
@@ -569,36 +575,7 @@ export class AdminControlPlaneService {
       createdAt: now,
       updatedAt: now,
     };
-    memoryTickets.set(ticket.id, ticket);
-
-    const prisma = getGlobalPrisma();
-    if (prisma) {
-      try {
-        await prisma.supportTicket.create({
-          data: {
-            id: ticket.id,
-            tenantId: ticket.tenantId ?? null,
-            requesterName: ticket.requesterName,
-            requesterEmail: ticket.requesterEmail,
-            subject: ticket.subject,
-            category: ticket.category,
-            priority: ticket.priority,
-            status: ticket.status,
-            messages: {
-              create: {
-                sender: ticket.requesterName,
-                senderRole: 'REQUESTER',
-                body: input.message,
-                internal: false,
-              },
-            },
-          },
-        });
-      } catch (err: any) {
-        logger.warn({ err: err?.message }, 'support.create_ticket_prisma_warning');
-      }
-    }
-    return ticket;
+    return ticketStore.create(ticket);
   }
 
   public async replyOrUpdateTicket(
@@ -613,23 +590,25 @@ export class AdminControlPlaneService {
     actorName: string,
     actorRole: string
   ) {
-    const t = memoryTickets.get(ticketId);
-    if (!t) return null;
-    if (patch.status) t.status = patch.status;
-    if (patch.priority) t.priority = patch.priority;
-    if (patch.assignedAgent !== undefined) t.assignedAgent = patch.assignedAgent;
-    if (patch.message) {
-      t.messages.push({
-        id: crypto.randomUUID(),
-        sender: actorName,
-        senderRole: actorRole,
-        body: patch.message,
-        internal: Boolean(patch.internal),
-        createdAt: new Date().toISOString(),
-      });
-    }
-    t.updatedAt = new Date().toISOString();
-    return t;
+    const reply: TicketMessage | undefined = patch.message
+      ? {
+          id: crypto.randomUUID(),
+          sender: actorName,
+          senderRole: actorRole,
+          body: patch.message,
+          internal: Boolean(patch.internal),
+          createdAt: new Date().toISOString(),
+        }
+      : undefined;
+    return ticketStore.update(
+      ticketId,
+      {
+        ...(patch.status ? { status: patch.status } : {}),
+        ...(patch.priority ? { priority: patch.priority } : {}),
+        ...(patch.assignedAgent !== undefined ? { assignedAgent: patch.assignedAgent } : {}),
+      },
+      reply
+    );
   }
 
   /** Cancels a tenant's subscription. Already-cancelled subscriptions are a conflict, not a silent no-op. */
@@ -870,11 +849,11 @@ export class AdminControlPlaneService {
   }
 
   public listGovernanceRequests() {
-    return Array.from(memoryGovernance.values());
+    return governanceStore.list();
   }
 
-  public async createGovernanceRequest(input: { tenantId: string; type: 'EXPORT' | 'DELETE'; requester: string }) {
-    const req: DataGovernanceDto = {
+  public async createGovernanceRequest(input: { tenantId?: string; type: 'EXPORT' | 'DELETE'; requester: string }) {
+    return governanceStore.create({
       id: crypto.randomUUID(),
       tenantId: input.tenantId,
       type: input.type,
@@ -882,9 +861,7 @@ export class AdminControlPlaneService {
       status: 'PENDING_REVIEW',
       retentionDeadline: new Date(Date.now() + 30 * 86400 * 1000).toISOString(),
       createdAt: new Date().toISOString(),
-    };
-    memoryGovernance.set(req.id, req);
-    return req;
+    });
   }
 
   public async updateGovernanceRequest(
@@ -893,9 +870,8 @@ export class AdminControlPlaneService {
     actorId: string,
     actorRole: string
   ) {
-    const row = memoryGovernance.get(id);
+    const row = await governanceStore.setStatus(id, status);
     if (!row) return null;
-    row.status = status;
     await recordAudit({
       actorId,
       actorRole,
@@ -925,13 +901,21 @@ export class AdminControlPlaneService {
   }
 
   public async getFullSnapshot() {
-    const [users, plans, invoices, moderationProducts, redisHealth, storageHealth] = await Promise.all([
+    // A section that cannot be read is left out (and logged) so the rest of the console still loads.
+    const orOmit = <T>(section: string, rows: Promise<T>) =>
+      rows.catch((err: any) => {
+        logger.error({ err: err?.message, section }, 'admin.snapshot_section_failed');
+        return undefined;
+      });
+    const [users, plans, invoices, moderationProducts, redisHealth, storageHealth, tickets, governanceRequests] = await Promise.all([
       this.listUsers(),
       billingCreditService.listPlans(true),
       billingCreditService.listInvoicesDurable(),
       this.listModerationQueue(),
       redisAdapter.health(),
       storageAdapter.health(),
+      orOmit('tickets', this.listSupportTickets()),
+      orOmit('governanceRequests', this.listGovernanceRequests()),
     ]);
 
     return {
@@ -950,10 +934,10 @@ export class AdminControlPlaneService {
       aiRouting: aiRoutingPolicy,
       moderationProducts,
       cmsPages: this.listCmsPages(),
-      tickets: this.listSupportTickets(),
+      tickets,
       featureFlags: this.listFeatureFlags(),
       webhooks: this.listWebhooks(),
-      governanceRequests: this.listGovernanceRequests(),
+      governanceRequests,
       settings: platformSettings,
       infrastructureHealth: {
         redis: redisHealth,

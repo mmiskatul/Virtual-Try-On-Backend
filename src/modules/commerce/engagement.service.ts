@@ -428,9 +428,8 @@ export class CommerceEngagementService {
   }
 
   public async submitDeletionRequest(userId: string, email: string, tenantId?: string) {
-    const effectiveTenantId = tenantId || db.getTenants()[0]?.id || 'tenant_aura';
     const req = await adminControlPlaneService.createGovernanceRequest({
-      tenantId: effectiveTenantId,
+      tenantId,
       type: 'DELETE',
       requester: email,
     });

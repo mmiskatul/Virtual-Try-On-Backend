@@ -407,7 +407,7 @@ export async function adminControlPlaneRoutes(app: FastifyInstance) {
     '/api/v1/admin/support/tickets',
     { preHandler: [authenticateToken, requirePermission('support', 'read')] },
     async (request: FastifyRequest) => {
-      return okResponse({ tickets: adminControlPlaneService.listSupportTickets() }, request.correlationId);
+      return okResponse({ tickets: await adminControlPlaneService.listSupportTickets() }, request.correlationId);
     }
   );
 
@@ -418,6 +418,9 @@ export async function adminControlPlaneRoutes(app: FastifyInstance) {
       const parsed = TicketCreateSchema.safeParse(request.body || {});
       if (!parsed.success) {
         return reply.status(400).send({ error: 'ValidationError', message: parsed.error.issues.map((i) => i.message).join('; ') });
+      }
+      if (parsed.data.tenantId && !db.getTenantById(parsed.data.tenantId)) {
+        return reply.status(400).send({ error: 'ValidationError', message: 'Tenant not found.' });
       }
       const ticket = await adminControlPlaneService.createSupportTicket(parsed.data);
       return reply.status(201).send(okResponse({ ticket }, request.correlationId));
@@ -495,7 +498,7 @@ export async function adminControlPlaneRoutes(app: FastifyInstance) {
     '/api/v1/admin/governance/requests',
     { preHandler: [authenticateToken, requirePermission('security', 'manage')] },
     async (request: FastifyRequest) => {
-      return okResponse({ requests: adminControlPlaneService.listGovernanceRequests() }, request.correlationId);
+      return okResponse({ requests: await adminControlPlaneService.listGovernanceRequests() }, request.correlationId);
     }
   );
 
