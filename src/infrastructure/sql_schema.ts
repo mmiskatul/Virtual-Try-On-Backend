@@ -97,6 +97,8 @@ CREATE TABLE IF NOT EXISTS subscriptions (
   status VARCHAR(32) NOT NULL DEFAULT 'ACTIVE',
   updated_at BIGINT NOT NULL
 );
+ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS extra_credits INT NOT NULL DEFAULT 0;
+ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS usage_period VARCHAR(7) NOT NULL DEFAULT '';
 
 -- 6. Orders Table
 CREATE TABLE IF NOT EXISTS orders (
@@ -190,5 +192,6 @@ CREATE TABLE IF NOT EXISTS usage_ledger (
   created_at BIGINT NOT NULL,
   updated_at BIGINT NOT NULL
 );
+ALTER TABLE usage_ledger ADD COLUMN IF NOT EXISTS credit_source VARCHAR(16) NOT NULL DEFAULT 'ALLOWANCE';
 CREATE INDEX IF NOT EXISTS idx_usage_ledger_tenant_period ON usage_ledger(tenant_id, billing_period);
 `;

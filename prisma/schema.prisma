@@ -147,6 +147,8 @@ model Subscription {
   productLimit      Int     @default(50) @map("product_limit")
   tryOnMonthlyQuota Int     @default(500) @map("try_on_monthly_quota")
   tryOnUsed         Int     @default(0) @map("try_on_used")
+  extraCredits      Int     @default(0) @map("extra_credits")
+  usagePeriod       String  @default("") @map("usage_period") @db.VarChar(7)
   status            String  @default("ACTIVE") @db.VarChar(32)
   billingInterval   String  @default("MONTHLY") @map("billing_interval") @db.VarChar(16)
   trialEndsAt       DateTime? @map("trial_ends_at") @db.Timestamptz
@@ -285,6 +287,7 @@ model UsageLedger {
   billingPeriod String @map("billing_period") @db.VarChar(16)
   reservedUnits Int    @map("reserved_units")
   finalUnits    Int?   @map("final_units")
+  creditSource  String @default("ALLOWANCE") @map("credit_source") @db.VarChar(16)
   status        String @default("RESERVED") @db.VarChar(32)
   createdAt     BigInt @map("created_at")
   updatedAt     BigInt @map("updated_at")
@@ -958,8 +961,8 @@ model WebhookDelivery {
 
 model DataGovernanceRequest {
   id                String   @id @default(uuid()) @db.Uuid
-  tenantId          String   @map("tenant_id") @db.VarChar(64)
-  tenant            Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  tenantId          String?  @map("tenant_id") @db.VarChar(64)
+  tenant            Tenant?  @relation(fields: [tenantId], references: [id], onDelete: SetNull)
   type              String   @db.VarChar(32)
   requester         String   @db.VarChar(255)
   status            String   @default("PENDING_REVIEW") @db.VarChar(32)
