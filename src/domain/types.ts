@@ -365,6 +365,10 @@ export interface Subscription {
   productLimit: number;
   tryOnMonthlyQuota: number;
   tryOnUsed: number;
+  /** The month tryOnUsed counts, "YYYY-MM" in Bangladesh time. Missing or empty means not known yet. */
+  usagePeriod?: string;
+  /** Try-ons granted by an admin, spent only after the monthly allowance. Missing means none. */
+  extraCredits?: number;
   status: 'ACTIVE' | 'TRIALING' | 'PAST_DUE' | 'CANCELLED';
   /** Epoch ms when a trial ends. Only meaningful while status is TRIALING. */
   trialEndsAt?: number;
@@ -408,6 +412,8 @@ export interface GenerationJob {
 }
 
 export interface UsageLedgerEntry {
+  /** Which balance paid for this try-on. Missing means the monthly allowance. */
+  creditSource?: 'ALLOWANCE' | 'EXTRA';
   id: string;
   generationId: string; // unique: one ledger entry per generation
   tenantId: string;

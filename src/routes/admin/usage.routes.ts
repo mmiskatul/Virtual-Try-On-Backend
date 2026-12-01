@@ -33,7 +33,8 @@ export async function adminUsageRoutes(app: FastifyInstance) {
         productLimit: sub?.productLimit ?? 0,
         quota,
         used,
-        remaining: Math.max(0, quota - used),
+        extraCredits: sub?.extraCredits ?? 0,
+        remaining: Math.max(0, quota - used) + (sub?.extraCredits ?? 0),
         percentUsed: quota > 0 ? Math.round((used / quota) * 100) : 0,
         generations: {
           total: tJobs.length,

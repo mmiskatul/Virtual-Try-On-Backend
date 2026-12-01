@@ -5,7 +5,8 @@ import { authenticateToken } from '../../infrastructure/auth.guard.js';
 import { okResponse } from '../../infrastructure/http.js';
 import { requirePermission } from '../../modules/rbac/rbac.catalog.js';
 import { tenantScopeGuard } from '../../modules/tenants/tenant.scope.js';
-import { billingCreditService } from '../../modules/billing/billing.service.js';
+import { billingCreditService, CreditChangeError } from '../../modules/billing/billing.service.js';
+import { logger } from '../../infrastructure/logger.js';
 
 const SubscribeSchema = z.object({
   planSlug: z.enum(['STARTER', 'PRO', 'ENTERPRISE']),
@@ -39,6 +40,13 @@ const CreditAdjustSchema = z.object({
   reason: z.string().min(4).max(400),
 });
 
+/** Recent credit history for responses where history is extra information: log a read failure and return none. */
+const ledgerOrEmpty = (tenantId: string, limit: number) =>
+  billingCreditService.listLedger(tenantId, limit).catch((err: any) => {
+    logger.error({ err: err?.message, tenantId }, 'billing.ledger_read_failed');
+    return [];
+  });
+
 export async function billingRoutes(app: FastifyInstance) {
   // Public SaaS Plan Catalog
   app.get('/api/v1/plans', async (request: FastifyRequest) => {
@@ -57,7 +65,8 @@ export async function billingRoutes(app: FastifyInstance) {
         billingCreditService.getCreditBalance(tenantId),
       ]);
       const subscription = db.getSubscription(tenantId);
-      const ledger = billingCreditService.getLedger(tenantId).slice(0, 50);
+      // A history problem must not take the whole billing page down.
+      const ledger = await ledgerOrEmpty(tenantId, 50);
       const invoices = billingCreditService.getInvoices(tenantId);
 
       return okResponse(
@@ -172,16 +181,23 @@ export async function billingRoutes(app: FastifyInstance) {
       if (!db.getTenantById(id)) {
         return reply.status(404).send({ error: 'NotFound', message: 'Tenant not found.' });
       }
-      const account = await billingCreditService.adjustCredits({
-        tenantId: id,
-        delta: parsed.data.delta,
-        promo: parsed.data.promo,
-        reason: parsed.data.reason,
-        actorId: request.authUser!.id,
-        actorRole: request.authUser!.role,
-        correlationId: request.correlationId,
-      });
-      return okResponse({ account, ledger: billingCreditService.getLedger(id).slice(0, 10) }, request.correlationId);
+      let account;
+      try {
+        account = await billingCreditService.adjustCredits({
+          tenantId: id,
+          delta: parsed.data.delta,
+          promo: parsed.data.promo,
+          reason: parsed.data.reason,
+          actorId: request.authUser!.id,
+          actorRole: request.authUser!.role,
+          correlationId: request.correlationId,
+        });
+      } catch (err) {
+        if (err instanceof CreditChangeError) return reply.status(409).send({ error: 'Conflict', message: err.message });
+        throw err;
+      }
+      // The grant is already saved: failing to read history back must not report it as failed.
+      return okResponse({ account, ledger: await ledgerOrEmpty(id, 10) }, request.correlationId);
     }
   );
 
@@ -192,7 +208,7 @@ export async function billingRoutes(app: FastifyInstance) {
       const tenantId = (request.query as any)?.tenantId;
       return okResponse(
         {
-          ledger: billingCreditService.getLedger(typeof tenantId === 'string' ? tenantId : undefined).slice(0, 100),
+          ledger: await billingCreditService.listLedger(typeof tenantId === 'string' ? tenantId : undefined, 100),
           invoices: billingCreditService.getInvoices(typeof tenantId === 'string' ? tenantId : undefined).slice(0, 100),
         },
         request.correlationId

@@ -28,6 +28,10 @@ export interface PlanDto {
 export interface CreditAccountDto {
   tenantId: string;
   availableCredits: number;
+  /** Unused part of the monthly allowance (included in availableCredits). */
+  allowanceRemaining: number;
+  /** Admin-granted credits, spent after the allowance (included in availableCredits). */
+  extraCredits: number;
   reservedCredits: number;
   promoCredits: number;
   updatedAt: string;
@@ -115,29 +119,13 @@ const DEFAULT_PLANS: PlanDto[] = [
 ];
 
 const memoryPlans = new Map<string, PlanDto>(DEFAULT_PLANS.map((p) => [p.id, p]));
-const memoryCredits = new Map<string, CreditAccountDto>();
 const memoryLedger: CreditLedgerDto[] = [];
 const memoryInvoices: InvoiceDto[] = [];
-const processedIdemKeys = new Set<string>();
+
+/** A grant or deduction that cannot be made; the message is safe to show the admin. */
+export class CreditChangeError extends Error {}
 
 export class BillingCreditService {
-  private ensureMemoryCreditAccount(tenantId: string): CreditAccountDto {
-    let acc = memoryCredits.get(tenantId);
-    if (!acc) {
-      const sub = db.getSubscription(tenantId);
-      const remaining = sub ? Math.max(0, sub.tryOnMonthlyQuota - sub.tryOnUsed) : 500;
-      acc = {
-        tenantId,
-        availableCredits: remaining,
-        reservedCredits: 0,
-        promoCredits: 0,
-        updatedAt: new Date().toISOString(),
-      };
-      memoryCredits.set(tenantId, acc);
-    }
-    return acc;
-  }
-
   public async seedDefaultPlans(): Promise<PlanDto[]> {
     const prisma = getGlobalPrisma();
     if (prisma) {
@@ -266,230 +254,123 @@ export class BillingCreditService {
     return input;
   }
 
-  public async getCreditBalance(tenantId: string): Promise<CreditAccountDto> {
-    const prisma = getGlobalPrisma();
-    if (prisma) {
-      try {
-        const row = await prisma.aiCreditAccount.findUnique({ where: { tenantId } });
-        if (row) {
-          const dto: CreditAccountDto = {
-            tenantId: row.tenantId,
-            availableCredits: row.availableCredits,
-            reservedCredits: row.reservedCredits,
-            promoCredits: row.promoCredits,
-            updatedAt: row.updatedAt.toISOString(),
-          };
-          memoryCredits.set(tenantId, dto);
-          return dto;
-        }
-      } catch {
-        // fallback to memory
-      }
-    }
-    return this.ensureMemoryCreditAccount(tenantId);
-  }
-
   /**
-   * Atomically reserves credits for an AI generation job using PostgreSQL `SELECT ... FOR UPDATE` row locking
-   * when Prisma is connected, plus strict idempotency key deduplication so concurrent requests cannot overdraft.
+   * What a shop can still spend: the unused monthly allowance, plus extra credits granted by an admin. Both live on the
+   * subscription, which is what every try-on checks (db.reserveGeneration).
    */
-  public async reserveCredits(input: {
-    tenantId: string;
-    units?: number;
-    generationId: string;
-    actor: string;
-    idempotencyKey?: string;
-  }): Promise<{ ok: true; balanceAfter: number } | { ok: false; error: 'INSUFFICIENT_CREDITS' }> {
-    const units = input.units ?? 1;
-    const idemKey = input.idempotencyKey || `reserve:${input.generationId}`;
-    if (processedIdemKeys.has(idemKey)) {
-      const bal = await this.getCreditBalance(input.tenantId);
-      return { ok: true, balanceAfter: bal.availableCredits + bal.promoCredits };
-    }
-
-    const prisma = getGlobalPrisma();
-    if (prisma) {
-      try {
-        const result = await prisma.$transaction(async (tx: any) => {
-          const acc = this.ensureMemoryCreditAccount(input.tenantId);
-          await tx.$executeRaw`
-            INSERT INTO ai_credit_accounts (id, tenant_id, available_credits, reserved_credits, promo_credits, updated_at)
-            VALUES (${crypto.randomUUID()}::uuid, ${input.tenantId}, ${acc.availableCredits}, 0, ${acc.promoCredits}, NOW())
-            ON CONFLICT (tenant_id) DO NOTHING
-          `;
-
-          const rows = await tx.$queryRaw<Array<{ available_credits: number; reserved_credits: number; promo_credits: number }>>`
-            SELECT available_credits, reserved_credits, promo_credits
-            FROM ai_credit_accounts
-            WHERE tenant_id = ${input.tenantId}
-            FOR UPDATE
-          `;
-
-          const locked = rows[0];
-          const totalSpendable = locked.available_credits + locked.promo_credits;
-          if (totalSpendable < units) {
-            return { ok: false as const, error: 'INSUFFICIENT_CREDITS' as const };
-          }
-
-          const fromPromo = Math.min(locked.promo_credits, units);
-          const fromAvail = units - fromPromo;
-          const nextAvail = locked.available_credits - fromAvail;
-          const nextPromo = locked.promo_credits - fromPromo;
-          const nextReserved = locked.reserved_credits + units;
-
-          await tx.aiCreditAccount.update({
-            where: { tenantId: input.tenantId },
-            data: { availableCredits: nextAvail, promoCredits: nextPromo, reservedCredits: nextReserved },
-          });
-
-          const balAfter = nextAvail + nextPromo;
-          await tx.aiCreditLedger.create({
-            data: {
-              tenantId: input.tenantId,
-              type: 'RESERVE',
-              delta: -units,
-              balanceAfter: balAfter,
-              reason: `Reserve ${units} unit(s) for generation ${input.generationId}`,
-              actor: input.actor,
-              referenceId: input.generationId,
-              idempotencyKey: idemKey,
-            },
-          });
-
-          memoryCredits.set(input.tenantId, {
-            tenantId: input.tenantId,
-            availableCredits: nextAvail,
-            promoCredits: nextPromo,
-            reservedCredits: nextReserved,
-            updatedAt: new Date().toISOString(),
-          });
-          return { ok: true as const, balanceAfter: balAfter };
-        });
-
-        if (result.ok) processedIdemKeys.add(idemKey);
-        return result;
-      } catch (err: any) {
-        logger.warn({ err: err?.message }, 'billing.reserve_credits_prisma_fallback');
-      }
-    }
-
-    // Synchronous in-memory atomic section when running offline tests
-    const acc = this.ensureMemoryCreditAccount(input.tenantId);
-    const totalSpendable = acc.availableCredits + acc.promoCredits;
-    if (totalSpendable < units) {
-      return { ok: false, error: 'INSUFFICIENT_CREDITS' };
-    }
-    const fromPromo = Math.min(acc.promoCredits, units);
-    const fromAvail = units - fromPromo;
-    acc.promoCredits -= fromPromo;
-    acc.availableCredits -= fromAvail;
-    acc.reservedCredits += units;
-    acc.updatedAt = new Date().toISOString();
-    processedIdemKeys.add(idemKey);
-
-    const balanceAfter = acc.availableCredits + acc.promoCredits;
-    memoryLedger.unshift({
-      id: crypto.randomUUID(),
-      tenantId: input.tenantId,
-      type: 'RESERVE',
-      delta: -units,
-      balanceAfter,
-      reason: `Reserve ${units} unit(s) for generation ${input.generationId}`,
-      actor: input.actor,
-      referenceId: input.generationId,
-      idempotencyKey: idemKey,
-      createdAt: new Date().toISOString(),
-    });
-
-    return { ok: true, balanceAfter };
+  public async getCreditBalance(tenantId: string): Promise<CreditAccountDto> {
+    const sub = db.getSubscription(tenantId);
+    const allowanceRemaining = sub ? Math.max(0, sub.tryOnMonthlyQuota - sub.tryOnUsed) : 0;
+    const extraCredits = sub?.extraCredits ?? 0;
+    return {
+      tenantId,
+      availableCredits: allowanceRemaining + extraCredits,
+      allowanceRemaining,
+      extraCredits,
+      reservedCredits: db.getUsageLedger(tenantId).filter((e) => e.status === 'RESERVED').length,
+      promoCredits: 0, // promo grants are extra credits too; the history keeps the label
+      updatedAt: new Date(sub?.updatedAt ?? Date.now()).toISOString(),
+    };
   }
 
-  public async settleCredits(input: {
+  /** What a finished try-on cost with the AI provider. */
+  public async recordGenerationCost(input: {
     tenantId: string;
     generationId: string;
-    outcome: 'CONSUME' | 'RELEASE';
-    units?: number;
     providerId?: string;
     modelKey?: string;
     estProviderUsd?: number;
   }): Promise<void> {
-    const units = input.units ?? 1;
-    const idemKey = `${input.outcome.toLowerCase()}:${input.generationId}`;
-    if (processedIdemKeys.has(idemKey)) return;
-    processedIdemKeys.add(idemKey);
-
-    const acc = this.ensureMemoryCreditAccount(input.tenantId);
-    if (input.outcome === 'CONSUME') {
-      acc.reservedCredits = Math.max(0, acc.reservedCredits - units);
-    } else {
-      acc.reservedCredits = Math.max(0, acc.reservedCredits - units);
-      acc.availableCredits += units;
+    const prisma = getGlobalPrisma();
+    if (!prisma) return;
+    try {
+      await prisma.aiCostRecord.create({
+        data: {
+          tenantId: input.tenantId,
+          generationJobId: input.generationId,
+          providerId: input.providerId || 'local',
+          modelKey: input.modelKey || 'default-tryon',
+          estProviderUsd: input.estProviderUsd ?? 0.04,
+          billedCredits: 1,
+        },
+      });
+    } catch (err: any) {
+      logger.warn({ err: err?.message }, 'billing.generation_cost_prisma_warning');
     }
-    acc.updatedAt = new Date().toISOString();
-    const balanceAfter = acc.availableCredits + acc.promoCredits;
+  }
 
-    memoryLedger.unshift({
-      id: crypto.randomUUID(),
-      tenantId: input.tenantId,
-      type: input.outcome,
-      delta: input.outcome === 'CONSUME' ? 0 : units,
-      balanceAfter,
-      reason: `${input.outcome} for generation ${input.generationId}`,
-      actor: 'system:worker',
-      referenceId: input.generationId,
-      idempotencyKey: idemKey,
-      createdAt: new Date().toISOString(),
-    });
+  /**
+   * Grants (or removes) a shop's extra credits and writes the matching history entry. The monthly allowance and plan
+   * changes never touch extra credits.
+   *
+   * With a database, the balance and its history are saved together or not at all. Credits being removed are set
+   * aside in memory first, so no try-on can spend them while the write is in progress; credits being granted become
+   * spendable only once saved. Try-on counting is held in memory, so this assumes a single backend instance.
+   */
+  private async changeExtraCredits(input: {
+    tenantId: string;
+    delta: number;
+    promo?: boolean;
+    reason: string;
+    actor: string;
+  }): Promise<{ applied: number; balanceAfter: number; entryType: CreditLedgerDto['type'] }> {
+    await db.whenSaved(); // a shop created a moment ago must exist in the database first
+    const sub = db.getSubscription(input.tenantId);
+    if (!sub) throw new CreditChangeError('This tenant has no subscription.');
+
+    // A deduction stops at zero; `applied` is what really changed.
+    const applied = input.delta > 0 ? input.delta : -Math.min(sub.extraCredits ?? 0, -input.delta);
+    if (applied === 0) throw new CreditChangeError('This tenant has no extra credits to remove.');
+    const entryType: CreditLedgerDto['type'] =
+      applied < 0 ? 'MANUAL_DEDUCT' : input.promo ? 'PROMO_GRANT' : 'MANUAL_ADD';
+    const referenceId = `adj_${Date.now()}`;
+    if (applied < 0) db.changeExtraCredits(input.tenantId, applied);
 
     const prisma = getGlobalPrisma();
+    let balanceAfter = (sub.extraCredits ?? 0) + Math.max(0, applied);
     if (prisma) {
       try {
-        await prisma.$transaction(async (tx: any) => {
-          const rows = await tx.$queryRaw<Array<{ available_credits: number; reserved_credits: number; promo_credits: number }>>`
-            SELECT available_credits, reserved_credits, promo_credits
-            FROM ai_credit_accounts
-            WHERE tenant_id = ${input.tenantId}
-            FOR UPDATE
-          `;
-          if (rows[0]) {
-            const cur = rows[0];
-            const nextReserved = Math.max(0, cur.reserved_credits - units);
-            const nextAvail = input.outcome === 'RELEASE' ? cur.available_credits + units : cur.available_credits;
-            await tx.aiCreditAccount.update({
-              where: { tenantId: input.tenantId },
-              data: { reservedCredits: nextReserved, availableCredits: nextAvail },
-            });
-            await tx.aiCreditLedger.create({
-              data: {
-                tenantId: input.tenantId,
-                type: input.outcome,
-                delta: input.outcome === 'CONSUME' ? 0 : units,
-                balanceAfter: nextAvail + cur.promo_credits,
-                reason: `${input.outcome} for generation ${input.generationId}`,
-                actor: 'system:worker',
-                referenceId: input.generationId,
-                idempotencyKey: idemKey,
-              },
-            });
-          }
-
-          if (input.outcome === 'CONSUME') {
-            await tx.aiCostRecord.create({
-              data: {
-                tenantId: input.tenantId,
-                generationJobId: input.generationId,
-                providerId: input.providerId || 'local',
-                modelKey: input.modelKey || 'default-tryon',
-                estProviderUsd: input.estProviderUsd ?? 0.04,
-                billedCredits: units,
-              },
-            });
-          }
+        balanceAfter = await prisma.$transaction(async (tx: any) => {
+          // Updating first locks the row, so history entries are stamped in the order the changes happen.
+          const row = await tx.subscription.update({
+            where: { tenantId: input.tenantId },
+            data: { extraCredits: { increment: applied } },
+            select: { extraCredits: true },
+          });
+          await tx.aiCreditLedger.create({
+            data: {
+              tenantId: input.tenantId,
+              type: entryType,
+              delta: applied,
+              balanceAfter: row.extraCredits,
+              reason: input.reason,
+              actor: input.actor.slice(0, 128),
+              referenceId,
+              createdAt: new Date(),
+            },
+          });
+          return row.extraCredits;
         });
-      } catch (err: any) {
-        logger.warn({ err: err?.message }, 'billing.settle_credits_prisma_warning');
+      } catch (err) {
+        if (applied < 0) db.changeExtraCredits(input.tenantId, -applied);
+        throw err;
       }
     }
+    if (applied > 0) db.changeExtraCredits(input.tenantId, applied);
+    if (!prisma) {
+      memoryLedger.unshift({
+        id: crypto.randomUUID(),
+        tenantId: input.tenantId,
+        type: entryType,
+        delta: applied,
+        balanceAfter,
+        reason: input.reason,
+        actor: input.actor,
+        referenceId,
+        createdAt: new Date().toISOString(),
+      });
+    }
+    return { applied, balanceAfter, entryType };
   }
 
   public async adjustCredits(input: {
@@ -501,74 +382,27 @@ export class BillingCreditService {
     actorRole: string;
     correlationId?: string;
   }): Promise<CreditAccountDto> {
-    const acc = this.ensureMemoryCreditAccount(input.tenantId);
-    if (input.promo && input.delta > 0) {
-      acc.promoCredits += input.delta;
-    } else {
-      acc.availableCredits = Math.max(0, acc.availableCredits + input.delta);
-    }
-    acc.updatedAt = new Date().toISOString();
-    const balanceAfter = acc.availableCredits + acc.promoCredits;
-
-    const entryType = input.promo ? 'PROMO_GRANT' : input.delta >= 0 ? 'MANUAL_ADD' : 'MANUAL_DEDUCT';
-    const refId = `adj_${Date.now()}`;
-    memoryLedger.unshift({
-      id: crypto.randomUUID(),
+    const { applied, balanceAfter, entryType } = await this.changeExtraCredits({
       tenantId: input.tenantId,
-      type: entryType,
       delta: input.delta,
-      balanceAfter,
+      promo: input.promo,
       reason: input.reason,
       actor: input.actorId,
-      referenceId: refId,
-      createdAt: new Date().toISOString(),
     });
-
-    const prisma = getGlobalPrisma();
-    if (prisma) {
-      try {
-        await prisma.aiCreditAccount.upsert({
-          where: { tenantId: input.tenantId },
-          update: {
-            availableCredits: acc.availableCredits,
-            promoCredits: acc.promoCredits,
-          },
-          create: {
-            tenantId: input.tenantId,
-            availableCredits: acc.availableCredits,
-            promoCredits: acc.promoCredits,
-            reservedCredits: acc.reservedCredits,
-          },
-        });
-        await prisma.aiCreditLedger.create({
-          data: {
-            tenantId: input.tenantId,
-            type: entryType,
-            delta: input.delta,
-            balanceAfter,
-            reason: input.reason,
-            actor: input.actorId,
-            referenceId: refId,
-          },
-        });
-      } catch (err: any) {
-        logger.warn({ err: err?.message }, 'billing.adjust_credits_prisma_warning');
-      }
-    }
 
     await recordAudit({
       actorId: input.actorId,
       actorRole: input.actorRole,
       tenantId: input.tenantId,
       action: `CREDITS_${entryType}`,
-      entity: 'AiCreditAccount',
+      entity: 'Subscription',
       entityId: input.tenantId,
       reason: input.reason,
       correlationId: input.correlationId,
-      details: { delta: input.delta, balanceAfter },
+      details: { requested: input.delta, delta: applied, extraCredits: balanceAfter },
     });
 
-    return acc;
+    return this.getCreditBalance(input.tenantId);
   }
 
   public async changeTenantPlan(input: {
@@ -590,20 +424,6 @@ export class BillingCreditService {
       tryOnMonthlyQuota: quota,
       status: 'ACTIVE',
     });
-
-    // Top up available credits to new tier allowance minus used if upgrading
-    const acc = this.ensureMemoryCreditAccount(input.tenantId);
-    const targetCredits = Math.max(0, quota - (updatedSub?.tryOnUsed ?? 0));
-    if (targetCredits > acc.availableCredits) {
-      await this.adjustCredits({
-        tenantId: input.tenantId,
-        delta: targetCredits - acc.availableCredits,
-        reason: `Plan change to ${plan.name}`,
-        actorId: input.actorId,
-        actorRole: input.actorRole,
-        correlationId: input.correlationId,
-      });
-    }
 
     const subtotal = input.billingInterval === 'ANNUAL' ? plan.annualPrice : plan.monthlyPrice;
     const taxAmount = Number((subtotal * 0.08).toFixed(2));
@@ -706,8 +526,30 @@ export class BillingCreditService {
     throw new Error('Could not allocate a unique invoice number');
   }
 
-  public getLedger(tenantId?: string): CreditLedgerDto[] {
-    return tenantId ? memoryLedger.filter((l) => l.tenantId === tenantId) : memoryLedger;
+  /** Credit history, newest first. With a database connected it is read from there, so it survives a restart. */
+  public async listLedger(tenantId?: string, limit = 100): Promise<CreditLedgerDto[]> {
+    const prisma = getGlobalPrisma();
+    if (!prisma) {
+      const entries = tenantId ? memoryLedger.filter((l) => l.tenantId === tenantId) : memoryLedger;
+      return entries.slice(0, limit);
+    }
+    const rows = await prisma.aiCreditLedger.findMany({
+      where: tenantId ? { tenantId } : undefined,
+      orderBy: { createdAt: 'desc' },
+      take: limit,
+    });
+    return rows.map((r: any) => ({
+      id: r.id,
+      tenantId: r.tenantId,
+      type: r.type,
+      delta: r.delta,
+      balanceAfter: r.balanceAfter,
+      reason: r.reason,
+      actor: r.actor,
+      referenceId: r.referenceId,
+      idempotencyKey: r.idempotencyKey ?? undefined,
+      createdAt: r.createdAt.toISOString(),
+    }));
   }
 
   public getInvoices(tenantId?: string): InvoiceDto[] {

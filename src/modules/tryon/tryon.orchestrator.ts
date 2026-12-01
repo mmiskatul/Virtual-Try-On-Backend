@@ -316,23 +316,6 @@ export class TryOnOrchestrator {
       };
     }
 
-    const creditHold = await billingCreditService.reserveCredits({
-      tenantId: product.tenantId,
-      units: 1,
-      generationId: reserve.job.id,
-      actor: input.userId || 'anon_shopper',
-      idempotencyKey: `reserve:${reserve.job.id}`,
-    });
-    if (!creditHold.ok) {
-      db.finalizeGeneration(reserve.job.id, 'FAILED', 'INSUFFICIENT_CREDITS');
-      return {
-        ok: false as const,
-        status: 402,
-        error: 'INSUFFICIENT_CREDITS',
-        message: 'Tenant has insufficient AI try-on credits remaining.',
-      };
-    }
-
     const jobId = reserve.job.id;
     // Describe the garment from the catalogue (name, type, colour, fabric ...) so the prompt fits this exact product.
     const garmentInfo = garmentInfoFromProduct(product, {
@@ -370,11 +353,6 @@ export class TryOnOrchestrator {
       });
     } catch (err: any) {
       db.finalizeGeneration(jobId, 'FAILED', 'INVALID_SOURCE_IMAGE');
-      await billingCreditService.settleCredits({
-        tenantId: product.tenantId,
-        generationId: jobId,
-        outcome: 'RELEASE',
-      });
       return {
         ok: false as const,
         status: 400,
@@ -552,10 +530,9 @@ export class TryOnOrchestrator {
     if (event.eventType === 'tryon.generation.completed') {
       db.finalizeGeneration(event.generationId, 'COMPLETED');
       if (meta) {
-        await billingCreditService.settleCredits({
+        await billingCreditService.recordGenerationCost({
           tenantId: meta.tenantId,
           generationId: event.generationId,
-          outcome: 'CONSUME',
           providerId: 'local',
           modelKey: event.model.key,
         });
@@ -606,13 +583,6 @@ export class TryOnOrchestrator {
       });
     } else {
       db.finalizeGeneration(event.generationId, 'FAILED', event.error.code);
-      if (meta) {
-        await billingCreditService.settleCredits({
-          tenantId: meta.tenantId,
-          generationId: event.generationId,
-          outcome: 'RELEASE',
-        });
-      }
       if (meta) {
         meta.status = 'FAILED';
         meta.errorCode = event.error.code;
@@ -722,14 +692,6 @@ export class TryOnOrchestrator {
     }
 
     db.finalizeGeneration(jobId, 'FAILED', 'CANCELLED_BY_USER');
-    const tenantForRelease = meta?.tenantId || job?.tenantId;
-    if (tenantForRelease) {
-      await billingCreditService.settleCredits({
-        tenantId: tenantForRelease,
-        generationId: jobId,
-        outcome: 'RELEASE',
-      });
-    }
     if (meta) {
       meta.status = 'CANCELLED';
       meta.errorCode = 'CANCELLED_BY_USER';

@@ -1,4 +1,5 @@
 import { domainEvents } from './domain_events.js';
+import { billingMonth } from '../domain/billing_month.js';
 import { toPublicProduct } from '../domain/product_meta.js';
 import { sizeAlertLevel, sizeStockTotals } from '../domain/low_stock.js';
 import fs from 'node:fs';
@@ -362,6 +363,11 @@ export class Database {
     return crypto.createHash('sha256').update(rawValue).digest('hex');
   }
 
+  /** Resolves once every change queued so far has been written to the database. */
+  public whenSaved(): Promise<void> {
+    return this.prismaSyncQueue;
+  }
+
   private enqueuePrismaSync(task: (prisma: PrismaDatabase) => Promise<void>): void {
     if (this.skipAsyncHydration) return;
     this.prismaSyncQueue = this.prismaSyncQueue
@@ -670,6 +676,7 @@ export class Database {
       productLimit: 50,
       tryOnMonthlyQuota: 500,
       tryOnUsed: 0,
+      usagePeriod: billingMonth(),
       status: 'ACTIVE',
       updatedAt: Date.now()
     });
@@ -1109,14 +1116,33 @@ export class Database {
 
   // --- Subscriptions ---
   public getSubscription(tenantId: string): Subscription | undefined {
-    return this.data.subscriptions.find(s => s.tenantId === tenantId);
+    const sub = this.data.subscriptions.find(s => s.tenantId === tenantId);
+    if (sub) this.startMonthIfNew(sub);
+    return sub;
+  }
+
+  /**
+   * Starts a new monthly allowance the first time a subscription is used in a new calendar month (Bangladesh time),
+   * so no scheduled job is needed and a server that was off at midnight still gets it right. Extra credits are kept.
+   * A count whose month is unknown is kept and treated as this month's.
+   */
+  private startMonthIfNew(sub: Subscription): void {
+    const month = billingMonth();
+    if (sub.usagePeriod && sub.usagePeriod >= month) return;
+    if (sub.usagePeriod) sub.tryOnUsed = 0;
+    sub.usagePeriod = month;
+    sub.updatedAt = Date.now();
+    this.save();
+    this.enqueuePrismaSync(async (prisma) => {
+      await prisma.startUsageMonth(sub.tenantId, month);
+    });
   }
 
   public updateSubscription(
     tenantId: string,
     updates: Partial<Pick<Subscription, 'plan' | 'productLimit' | 'tryOnMonthlyQuota' | 'status' | 'trialEndsAt'>>
   ): Subscription | undefined {
-    const sub = this.data.subscriptions.find(s => s.tenantId === tenantId);
+    const sub = this.getSubscription(tenantId);
     if (!sub) return undefined;
     Object.assign(sub, updates, { updatedAt: Date.now() });
     this.save();
@@ -1124,6 +1150,18 @@ export class Database {
       await prisma.updateSubscription(tenantId, sub);
     });
     return sub;
+  }
+
+  /**
+   * Changes a shop's extra credits in memory only. The billing service saves grants and deductions itself, together
+   * with their history; try-ons save their own change in saveGeneration.
+   */
+  public changeExtraCredits(tenantId: string, change: number): void {
+    const sub = this.getSubscription(tenantId);
+    if (!sub) return;
+    sub.extraCredits = Math.max(0, (sub.extraCredits ?? 0) + change);
+    sub.updatedAt = Date.now();
+    this.save();
   }
 
   public getAllGenerations(): GenerationJob[] {
@@ -1135,7 +1173,7 @@ export class Database {
   }
 
   public recordTryOnUsage(tenantId: string): void {
-    const sub = this.data.subscriptions.find(s => s.tenantId === tenantId);
+    const sub = this.getSubscription(tenantId);
     if (sub) {
       sub.tryOnUsed += 1;
       sub.updatedAt = Date.now();
@@ -1149,10 +1187,6 @@ export class Database {
   }
 
   // --- Generation jobs & usage ledger (quota reservation) ---
-  private billingPeriod(ts = Date.now()): string {
-    return new Date(ts).toISOString().slice(0, 7);
-  }
-
   /**
    * Atomically checks quota and creates a generation job + ledger entry.
    * Fully synchronous: on Node's single thread two concurrent requests can never both
@@ -1176,10 +1210,12 @@ export class Database {
       if (existing) return { ok: true, job: existing, duplicate: true };
     }
 
-    const sub = this.data.subscriptions.find(s => s.tenantId === tenantId);
+    const sub = this.getSubscription(tenantId);
     if (!sub) return { ok: false, error: 'NO_SUBSCRIPTION' };
     if (sub.status !== 'ACTIVE') return { ok: false, error: 'SUBSCRIPTION_INACTIVE' };
-    if (sub.tryOnUsed >= sub.tryOnMonthlyQuota) return { ok: false, error: 'QUOTA_EXHAUSTED' };
+    // The monthly allowance is spent first, then any extra credits.
+    const fromAllowance = sub.tryOnUsed < sub.tryOnMonthlyQuota;
+    if (!fromAllowance && !((sub.extraCredits ?? 0) > 0)) return { ok: false, error: 'QUOTA_EXHAUSTED' };
 
     const now = Date.now();
     const generationId = `gen_${now}_${crypto.randomBytes(5).toString('hex')}`;
@@ -1199,31 +1235,33 @@ export class Database {
       id: `led_${generationId}`,
       generationId,
       tenantId,
-      billingPeriod: this.billingPeriod(now),
+      billingPeriod: billingMonth(now),
       reservedUnits: 1,
+      creditSource: fromAllowance ? 'ALLOWANCE' : 'EXTRA',
       status: 'RESERVED',
       createdAt: now,
       updatedAt: now
     };
-    sub.tryOnUsed += 1;
+    if (fromAllowance) sub.tryOnUsed += 1;
+    else sub.extraCredits = sub.extraCredits! - 1;
     sub.updatedAt = now;
     this.data.generationJobs.push(job);
     this.data.usageLedger.push(entry);
     this.save();
-    this.syncGeneration(job, entry, sub);
+    this.syncGeneration(job, entry, sub, fromAllowance ? 0 : -1);
     return { ok: true, job, accessToken, duplicate: false };
   }
 
-  private syncGeneration(job: GenerationJob, entry: UsageLedgerEntry, sub: Subscription): void {
+  private syncGeneration(job: GenerationJob, entry: UsageLedgerEntry, sub: Subscription, extraChange = 0): void {
     this.enqueuePrismaSync(async (prisma) => {
-      await prisma.saveGeneration(job, entry, sub);
+      await prisma.saveGeneration(job, entry, sub, extraChange);
     });
   }
 
   public attachProviderJob(generationId: string, providerJobId: string): void {
     const job = this.data.generationJobs.find(j => j.id === generationId);
     const entry = this.data.usageLedger.find(l => l.generationId === generationId);
-    const sub = job && this.data.subscriptions.find(s => s.tenantId === job.tenantId);
+    const sub = job && this.getSubscription(job.tenantId);
     if (!job || !entry || !sub) return;
     job.providerJobId = providerJobId;
     if (job.status === 'QUEUED') job.status = 'PROCESSING';
@@ -1243,7 +1281,7 @@ export class Database {
   ): void {
     const job = this.data.generationJobs.find(j => j.id === generationId);
     const entry = this.data.usageLedger.find(l => l.generationId === generationId);
-    const sub = job && this.data.subscriptions.find(s => s.tenantId === job.tenantId);
+    const sub = job && this.getSubscription(job.tenantId);
     if (!job || !entry || !sub) return;
     if (entry.status !== 'RESERVED') return; // already finalized -> idempotent
 
@@ -1252,17 +1290,25 @@ export class Database {
     job.errorCode = outcome === 'FAILED' ? (errorCode || 'GENERATION_FAILED') : undefined;
     job.updatedAt = now;
     entry.updatedAt = now;
+    let extraChange = 0;
     if (outcome === 'COMPLETED') {
       entry.status = 'CONSUMED';
       entry.finalUnits = 1;
     } else {
       entry.status = 'RELEASED';
       entry.finalUnits = 0;
-      sub.tryOnUsed = Math.max(0, sub.tryOnUsed - 1);
+      // Give the try-on back to whichever balance paid for it.
+      if (entry.creditSource === 'EXTRA') {
+        sub.extraCredits = (sub.extraCredits ?? 0) + 1;
+        extraChange = 1;
+      } else if (billingMonth(entry.createdAt) === sub.usagePeriod) {
+        // A try-on from an earlier month is not added to this month's allowance.
+        sub.tryOnUsed = Math.max(0, sub.tryOnUsed - 1);
+      }
       sub.updatedAt = now;
     }
     this.save();
-    this.syncGeneration(job, entry, sub);
+    this.syncGeneration(job, entry, sub, extraChange);
   }
 
   /** Returns the job only if the caller holds the access token issued to the originating session. */

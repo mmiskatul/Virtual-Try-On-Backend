@@ -1,4 +1,5 @@
 import { PrismaClient } from '@prisma/client';
+import { billingMonth } from '../domain/billing_month.js';
 import { hasProductMetaUpdate, packProductMeta, unpackProductMeta } from '../domain/product_meta.js';
 import pg from 'pg';
 import { createPrismaInstance, adoptGlobalPrisma } from './prisma.js';
@@ -163,6 +164,7 @@ export class PrismaDatabase {
         productLimit: 50,
         tryOnMonthlyQuota: 500,
         tryOnUsed: 0,
+        usagePeriod: billingMonth(),
         status: 'ACTIVE',
         updatedAt: BigInt(Date.now()),
       },
@@ -573,6 +575,7 @@ export class PrismaDatabase {
         billingPeriod: r.billingPeriod,
         reservedUnits: r.reservedUnits,
         finalUnits: r.finalUnits ?? undefined,
+        creditSource: r.creditSource,
         status: r.status,
         createdAt: Number(r.createdAt),
         updatedAt: Number(r.updatedAt),
@@ -580,7 +583,24 @@ export class PrismaDatabase {
     };
   }
 
-  public async saveGeneration(job: GenerationJob, entry: UsageLedgerEntry, sub: Subscription): Promise<void> {
+  /**
+   * Records that a new month has started. The database decides from its own stored month whether to clear the count,
+   * never from the caller's copy, which may be out of date while the server is still loading.
+   */
+  public async startUsageMonth(tenantId: string, month: string): Promise<void> {
+    if (!this.prisma) return;
+    await this.prisma.$transaction([
+      // An earlier month: start again from zero.
+      this.prisma.subscription.updateMany({
+        where: { tenantId, usagePeriod: { not: '', lt: month } },
+        data: { tryOnUsed: 0, usagePeriod: month },
+      }),
+      // Month unknown: keep the count and note which month it now belongs to.
+      this.prisma.subscription.updateMany({ where: { tenantId, usagePeriod: '' }, data: { usagePeriod: month } }),
+    ]);
+  }
+
+  public async saveGeneration(job: GenerationJob, entry: UsageLedgerEntry, sub: Subscription, extraChange = 0): Promise<void> {
     if (!this.prisma || !this.connected) return;
     await this.prisma.$transaction([
       this.prisma.generationJob.upsert({
@@ -601,7 +621,7 @@ export class PrismaDatabase {
         create: {
           id: entry.id, generationId: entry.generationId, tenantId: entry.tenantId,
           billingPeriod: entry.billingPeriod, reservedUnits: entry.reservedUnits,
-          finalUnits: entry.finalUnits ?? null, status: entry.status,
+          finalUnits: entry.finalUnits ?? null, status: entry.status, creditSource: entry.creditSource ?? 'ALLOWANCE',
           createdAt: BigInt(entry.createdAt), updatedAt: BigInt(entry.updatedAt),
         },
         update: {
@@ -610,7 +630,13 @@ export class PrismaDatabase {
       }),
       this.prisma.subscription.updateMany({
         where: { tenantId: sub.tenantId },
-        data: { tryOnUsed: sub.tryOnUsed, updatedAt: BigInt(sub.updatedAt) },
+        data: {
+          tryOnUsed: sub.tryOnUsed,
+          usagePeriod: sub.usagePeriod ?? '',
+          updatedAt: BigInt(sub.updatedAt),
+          // A relative change, never the in-memory total: a grant saved at the same moment must not be overwritten.
+          ...(extraChange ? { extraCredits: { increment: extraChange } } : {}),
+        },
       }),
     ]);
   }
@@ -765,6 +791,7 @@ export class PrismaDatabase {
           productLimit: s.productLimit,
           tryOnMonthlyQuota: s.tryOnMonthlyQuota,
           tryOnUsed: s.tryOnUsed,
+          usagePeriod: s.usagePeriod ?? '',
           status: s.status,
           trialEndsAt: s.trialEndsAt ? new Date(s.trialEndsAt) : null,
           updatedAt: BigInt(s.updatedAt),
@@ -776,6 +803,8 @@ export class PrismaDatabase {
           productLimit: s.productLimit,
           tryOnMonthlyQuota: s.tryOnMonthlyQuota,
           tryOnUsed: s.tryOnUsed,
+          extraCredits: s.extraCredits ?? 0,
+          usagePeriod: s.usagePeriod ?? '',
           status: s.status,
           trialEndsAt: s.trialEndsAt ? new Date(s.trialEndsAt) : null,
           updatedAt: BigInt(s.updatedAt),
@@ -1182,6 +1211,8 @@ export class PrismaDatabase {
       productLimit: row.productLimit,
       tryOnMonthlyQuota: row.tryOnMonthlyQuota,
       tryOnUsed: row.tryOnUsed,
+      extraCredits: row.extraCredits,
+      usagePeriod: row.usagePeriod,
       status: row.status as any,
       ...(row.trialEndsAt ? { trialEndsAt: new Date(row.trialEndsAt).getTime() } : {}),
       updatedAt: Number(row.updatedAt),

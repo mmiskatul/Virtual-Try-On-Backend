@@ -907,7 +907,7 @@ export class AdminControlPlaneService {
         logger.error({ err: err?.message, section }, 'admin.snapshot_section_failed');
         return undefined;
       });
-    const [users, plans, invoices, moderationProducts, redisHealth, storageHealth, tickets, governanceRequests] = await Promise.all([
+    const [users, plans, invoices, moderationProducts, redisHealth, storageHealth, tickets, governanceRequests, creditLedger] = await Promise.all([
       this.listUsers(),
       billingCreditService.listPlans(true),
       billingCreditService.listInvoicesDurable(),
@@ -916,6 +916,7 @@ export class AdminControlPlaneService {
       storageAdapter.health(),
       orOmit('tickets', this.listSupportTickets()),
       orOmit('governanceRequests', this.listGovernanceRequests()),
+      orOmit('creditLedger', billingCreditService.listLedger(undefined, 100)),
     ]);
 
     return {
@@ -929,7 +930,7 @@ export class AdminControlPlaneService {
       orders: db.getOrders(),
       refunds: this.listRefunds(),
       invoices,
-      creditLedger: billingCreditService.getLedger().slice(0, 100),
+      creditLedger,
       aiModels: memoryAiModels,
       aiRouting: aiRoutingPolicy,
       moderationProducts,
