@@ -614,6 +614,7 @@ model PaymentRecord {
   currency       String   @default("BDT") @db.VarChar(8)
   status         String   @db.VarChar(32)
   failureReason  String?  @map("failure_reason") @db.Text
+  metadata       Json?
   idempotencyKey String?  @unique @map("idempotency_key") @db.VarChar(128)
   createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz
 
