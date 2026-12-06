@@ -2,9 +2,9 @@ import { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
 import { db } from '../../infrastructure/database.js';
 import { createAdminMiddleware, registerScopedPreHandlers } from '../../infrastructure/auth.guard.js';
 import { requireAnyPermission, requirePermission } from '../../modules/rbac/rbac.catalog.js';
+import { billingCreditService } from '../../modules/billing/billing.service.js';
 
 const guards = createAdminMiddleware();
-const PLANS = ['STARTER', 'PRO', 'ENTERPRISE'];
 
 function limitParam(raw: unknown, fallback = 100): number {
   const n = Number(raw);
@@ -85,8 +85,9 @@ export async function adminUsageRoutes(app: FastifyInstance) {
 
     const updates: any = {};
     if (body.plan !== undefined) {
-      if (!PLANS.includes(body.plan)) {
-        return reply.status(400).send({ error: 'ValidationError', message: `plan must be one of ${PLANS.join(', ')}.` });
+      const known = (await billingCreditService.listPlans(true)).map((p) => p.slug);
+      if (typeof body.plan !== 'string' || !known.includes(body.plan)) {
+        return reply.status(400).send({ error: 'ValidationError', message: `plan must be one of ${known.join(', ')}.` });
       }
       updates.plan = body.plan;
     }
