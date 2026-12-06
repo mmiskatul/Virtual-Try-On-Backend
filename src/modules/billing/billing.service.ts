@@ -2,7 +2,6 @@ import crypto from 'node:crypto';
 import { db } from '../../infrastructure/database.js';
 import { getGlobalPrisma } from '../../infrastructure/prisma.js';
 import { logger } from '../../infrastructure/logger.js';
-import { SubscriptionPlan } from '../../domain/types.js';
 import { recordAudit } from '../audit/audit.service.js';
 import { isUniqueViolation, nextInvoiceNumber } from './invoice_number.js';
 
@@ -122,6 +121,21 @@ const memoryPlans = new Map<string, PlanDto>(DEFAULT_PLANS.map((p) => [p.id, p])
 const memoryLedger: CreditLedgerDto[] = [];
 const memoryInvoices: InvoiceDto[] = [];
 
+/** What a plan costs for an interval: subtotal, 8% tax and total. One place, so checkout and invoices always agree. */
+export function planPrice(plan: Pick<PlanDto, 'monthlyPrice' | 'annualPrice'>, interval: 'MONTHLY' | 'ANNUAL' = 'MONTHLY') {
+  const subtotal = interval === 'ANNUAL' ? plan.annualPrice : plan.monthlyPrice;
+  const taxAmount = Number((subtotal * 0.08).toFixed(2));
+  return { subtotal, taxAmount, total: Number((subtotal + taxAmount).toFixed(2)) };
+}
+
+/** Plan builder problems the admin can fix; the message is safe to show. */
+export class PlanError extends Error {
+  constructor(message: string, readonly status: 404 | 409 = 409) { super(message); }
+}
+
+/** The three plans the platform re-creates on start. They can be hidden but not deleted. */
+export const BUILT_IN_PLAN_IDS = new Set(DEFAULT_PLANS.map((p) => p.id));
+
 /** A grant or deduction that cannot be made; the message is safe to show the admin. */
 export class CreditChangeError extends Error {}
 
@@ -202,6 +216,13 @@ export class BillingCreditService {
   }
 
   public async upsertPlan(input: PlanDto, actorId: string, actorRole: string, correlationId?: string): Promise<PlanDto> {
+    const existing = await this.listPlans(true);
+    const clash = existing.find((p) => p.slug === input.slug && p.id !== input.id);
+    if (clash) throw new PlanError(`The slug ${input.slug} is already used by "${clash.name}".`);
+    const current = existing.find((p) => p.id === input.id);
+    // Subscriptions store the slug, so renaming it would orphan every tenant on this plan.
+    if (current && current.slug !== input.slug) throw new PlanError('A plan slug cannot be changed after it is created.');
+
     memoryPlans.set(input.id, input);
     const prisma = getGlobalPrisma();
     if (prisma) {
@@ -229,6 +250,10 @@ export class BillingCreditService {
             publicVisible: input.publicVisible,
           },
         });
+        // Entitlements the builder removed must go too, or they come back on the next read.
+        await prisma.planEntitlement.deleteMany({
+          where: { planId: input.id, featureKey: { notIn: input.entitlements.map((e) => e.featureKey) } },
+        });
         for (const ent of input.entitlements) {
           await prisma.planEntitlement.upsert({
             where: { planId_featureKey: { planId: input.id, featureKey: ent.featureKey } },
@@ -244,14 +269,44 @@ export class BillingCreditService {
     await recordAudit({
       actorId,
       actorRole,
-      action: 'ADMIN_PLAN_UPSERTED',
+      action: current ? 'ADMIN_PLAN_UPDATED' : 'ADMIN_PLAN_CREATED',
       entity: 'Plan',
       entityId: input.id,
       correlationId,
-      details: { slug: input.slug, monthlyPrice: input.monthlyPrice },
+      details: {
+        slug: input.slug,
+        monthlyPrice: input.monthlyPrice,
+        annualPrice: input.annualPrice,
+        before: current ? { monthlyPrice: current.monthlyPrice, annualPrice: current.annualPrice, publicVisible: current.publicVisible } : undefined,
+      },
     });
 
     return input;
+  }
+
+  /** Deletes a plan nobody is on. Plans in use (or built in) must be hidden instead. */
+  public async deletePlan(id: string, actorId: string, actorRole: string, correlationId?: string): Promise<void> {
+    const plan = (await this.listPlans(true)).find((p) => p.id === id);
+    if (!plan) throw new PlanError('Plan not found.', 404);
+    if (BUILT_IN_PLAN_IDS.has(id)) throw new PlanError('Built-in plans cannot be deleted. Hide the plan instead.');
+    const users = this.countSubscribers(plan.slug);
+    if (users > 0) throw new PlanError(`${users} shop(s) are on this plan. Hide it from new sign-ups instead, or move them first.`);
+
+    memoryPlans.delete(id);
+    const prisma = getGlobalPrisma();
+    if (prisma) {
+      try {
+        await prisma.plan.delete({ where: { id } });
+      } catch (err: any) {
+        logger.warn({ err: err?.message }, 'billing.delete_plan_prisma_warning');
+      }
+    }
+    await recordAudit({ actorId, actorRole, action: 'ADMIN_PLAN_DELETED', entity: 'Plan', entityId: id, correlationId, details: { slug: plan.slug } });
+  }
+
+  /** How many shops are subscribed to a plan slug. */
+  public countSubscribers(slug: string): number {
+    return db.getTenants().filter((t) => db.getSubscription(t.id)?.plan === slug).length;
   }
 
   /**
@@ -407,27 +462,28 @@ export class BillingCreditService {
 
   public async changeTenantPlan(input: {
     tenantId: string;
-    planSlug: SubscriptionPlan;
+    planSlug: string;
     billingInterval?: 'MONTHLY' | 'ANNUAL';
     actorId: string;
     actorRole: string;
     correlationId?: string;
+    /** Set when the plan is being switched because this gateway payment succeeded. */
+    paymentId?: string;
   }) {
     const plans = await this.listPlans(true);
-    const plan = plans.find((p) => p.slug === input.planSlug) || DEFAULT_PLANS[0];
+    const plan = plans.find((p) => p.slug === input.planSlug);
+    if (!plan) throw new PlanError(`Plan ${input.planSlug} does not exist.`, 404);
     const prodLimit = plan.entitlements.find((e) => e.featureKey === 'max_products')?.limitValue ?? 50;
     const quota = plan.entitlements.find((e) => e.featureKey === 'monthly_tryons')?.limitValue ?? 500;
 
     const updatedSub = db.updateSubscription(input.tenantId, {
-      plan: input.planSlug,
+      plan: plan.slug,
       productLimit: prodLimit,
       tryOnMonthlyQuota: quota,
       status: 'ACTIVE',
     });
 
-    const subtotal = input.billingInterval === 'ANNUAL' ? plan.annualPrice : plan.monthlyPrice;
-    const taxAmount = Number((subtotal * 0.08).toFixed(2));
-    const total = Number((subtotal + taxAmount).toFixed(2));
+    const { subtotal, taxAmount, total } = planPrice(plan, input.billingInterval);
     const invoice = await this.issueInvoice({
       tenantId: input.tenantId,
       period: new Date().toISOString().slice(0, 7),
@@ -460,7 +516,7 @@ export class BillingCreditService {
       entity: 'Subscription',
       entityId: input.tenantId,
       correlationId: input.correlationId,
-      details: { planSlug: input.planSlug, invoiceNo: invoice.invoiceNo, total },
+      details: { planSlug: plan.slug, invoiceNo: invoice.invoiceNo, total, paymentId: input.paymentId },
     });
 
     return {
