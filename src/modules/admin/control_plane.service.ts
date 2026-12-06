@@ -7,6 +7,7 @@ import { redisAdapter } from '../../infrastructure/redis.js';
 import { storageAdapter } from '../../infrastructure/storage.adapter.js';
 import { recordAudit } from '../audit/audit.service.js';
 import { revokeAllUserSessions } from '../auth/jwt.verifier.js';
+import { listPayments } from '../billing/payments/payment.store.js';
 import { billingCreditService } from '../billing/billing.service.js';
 import { catalogRepository } from '../catalog/catalog.repository.js';
 import { hasPermission } from '../rbac/rbac.catalog.js';
@@ -209,6 +210,7 @@ const SNAPSHOT_SECTION_PERMISSIONS: Record<string, string[]> = {
   refunds: ['billing:read'],
   invoices: ['billing:read'],
   creditLedger: ['billing:read'],
+  payments: ['billing:read'],
   aiModels: ['ai:read'],
   aiRouting: ['ai:read'],
   moderationProducts: ['moderation:read'],
@@ -308,11 +310,15 @@ export class AdminControlPlaneService {
     name: string;
     slug: string;
     contactEmail: string;
-    planSlug: 'STARTER' | 'PRO' | 'ENTERPRISE';
+    planSlug: string;
     actorId: string;
     actorRole: string;
     correlationId?: string;
   }) {
+    // Check the plan first, so an unknown plan never leaves a half-created tenant behind.
+    if (!(await billingCreditService.listPlans(true)).some((p) => p.slug === input.planSlug)) {
+      return { ok: false as const, error: 'ValidationError', message: `Plan '${input.planSlug}' does not exist.` };
+    }
     const cleanSlug = input.slug.toLowerCase().trim().replace(/[^a-z0-9-]+/g, '-');
     if (db.getTenantBySlug(cleanSlug)) {
       return { ok: false as const, error: 'ConflictError', message: `Tenant slug '${cleanSlug}' already exists.` };
@@ -907,7 +913,7 @@ export class AdminControlPlaneService {
         logger.error({ err: err?.message, section }, 'admin.snapshot_section_failed');
         return undefined;
       });
-    const [users, plans, invoices, moderationProducts, redisHealth, storageHealth, tickets, governanceRequests, creditLedger] = await Promise.all([
+    const [users, plans, invoices, moderationProducts, redisHealth, storageHealth, tickets, governanceRequests, creditLedger, payments] = await Promise.all([
       this.listUsers(),
       billingCreditService.listPlans(true),
       billingCreditService.listInvoicesDurable(),
@@ -917,6 +923,7 @@ export class AdminControlPlaneService {
       orOmit('tickets', this.listSupportTickets()),
       orOmit('governanceRequests', this.listGovernanceRequests()),
       orOmit('creditLedger', billingCreditService.listLedger(undefined, 100)),
+      orOmit('payments', listPayments({}, 200)),
     ]);
 
     return {
@@ -931,6 +938,7 @@ export class AdminControlPlaneService {
       refunds: this.listRefunds(),
       invoices,
       creditLedger,
+      payments,
       aiModels: memoryAiModels,
       aiRouting: aiRoutingPolicy,
       moderationProducts,
