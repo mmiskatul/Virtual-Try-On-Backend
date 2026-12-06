@@ -15,7 +15,8 @@ export type AuthTokenType = 'EMAIL_VERIFICATION' | 'PASSWORD_RESET';
 export type TryOnCategory = 'tops' | 'bottoms' | 'dresses' | 'outerwear' | 'all';
 export type OrderStatus = 'PENDING' | 'PROCESSING' | 'SHIPPED' | 'DELIVERED' | 'CANCELLED';
 export type PaymentStatus = 'PENDING' | 'PAID' | 'FAILED' | 'REFUNDED';
-export type SubscriptionPlan = 'STARTER' | 'PRO' | 'ENTERPRISE';
+/** A plan slug. The three built-in plans are STARTER, PRO and ENTERPRISE; admins can create more. */
+export type SubscriptionPlan = string;
 
 export const STOREFRONT_HEADER_STYLES = [
   'split',
