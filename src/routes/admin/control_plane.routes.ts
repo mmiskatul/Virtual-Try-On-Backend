@@ -15,7 +15,7 @@ const CreateTenantSchema = z.object({
   name: z.string().min(2).max(120),
   slug: z.string().min(2).max(80),
   contactEmail: z.string().email(),
-  planSlug: z.enum(['STARTER', 'PRO', 'ENTERPRISE']).default('STARTER'),
+  planSlug: z.string().min(2).max(64).transform((v) => v.toUpperCase()).default('STARTER'),
 });
 
 const UserStatusSchema = z.object({
@@ -123,7 +123,7 @@ export async function adminControlPlaneRoutes(app: FastifyInstance) {
         correlationId: request.correlationId,
       });
       if (!res.ok) {
-        return reply.status(409).send({ error: res.error, message: res.message });
+        return reply.status(res.error === 'ValidationError' ? 400 : 409).send({ error: res.error, message: res.message });
       }
       return reply.status(201).send(okResponse(res, request.correlationId));
     }
