@@ -5,32 +5,39 @@ import { authenticateToken } from '../../infrastructure/auth.guard.js';
 import { okResponse } from '../../infrastructure/http.js';
 import { requirePermission } from '../../modules/rbac/rbac.catalog.js';
 import { tenantScopeGuard } from '../../modules/tenants/tenant.scope.js';
-import { billingCreditService, CreditChangeError } from '../../modules/billing/billing.service.js';
+import { billingCreditService, CreditChangeError, PlanError } from '../../modules/billing/billing.service.js';
+import { CheckoutError, paymentService } from '../../modules/billing/payments/payment.service.js';
 import { logger } from '../../infrastructure/logger.js';
 
 const SubscribeSchema = z.object({
-  planSlug: z.enum(['STARTER', 'PRO', 'ENTERPRISE']),
+  planSlug: z.string().min(2).max(64).transform((v) => v.toUpperCase()),
   billingInterval: z.enum(['MONTHLY', 'ANNUAL']).default('MONTHLY'),
 });
 
 const AdminPlanUpsertSchema = z.object({
-  id: z.string().min(2).max(64),
-  slug: z.string().min(2).max(64).transform((s) => s.toUpperCase()),
+  id: z.string().min(2).max(64).optional(),
+  slug: z
+    .string()
+    .min(2)
+    .max(64)
+    .regex(/^[A-Za-z0-9_-]+$/, 'Slug may only contain letters, numbers, - and _')
+    .transform((s) => s.toUpperCase()),
   name: z.string().min(2).max(128),
   description: z.string().default(''),
-  monthlyPrice: z.number().nonnegative(),
-  annualPrice: z.number().nonnegative(),
+  monthlyPrice: z.number().nonnegative().max(10_000_000),
+  annualPrice: z.number().nonnegative().max(100_000_000),
   currency: z.string().default('BDT').transform(() => 'BDT'),
   trialDays: z.number().int().min(0).default(14),
   publicVisible: z.boolean().default(true),
   entitlements: z
     .array(
       z.object({
-        featureKey: z.string().min(1),
+        featureKey: z.string().min(1).max(64).regex(/^[a-z0-9_]+$/, 'Feature keys are lowercase letters, numbers and _'),
         state: z.enum(['ENABLED', 'DISABLED', 'LIMIT']),
-        limitValue: z.number().int().nullable().optional(),
+        limitValue: z.number().int().min(0).nullable().optional(),
       })
     )
+    .max(50)
     .default([]),
 });
 
@@ -46,6 +53,13 @@ const ledgerOrEmpty = (tenantId: string, limit: number) =>
     logger.error({ err: err?.message, tenantId }, 'billing.ledger_read_failed');
     return [];
   });
+
+function planErrorReply(reply: FastifyReply, err: unknown) {
+  if (err instanceof PlanError) {
+    return reply.status(err.status).send({ error: err.status === 404 ? 'NotFound' : 'Conflict', message: err.message });
+  }
+  throw err;
+}
 
 export async function billingRoutes(app: FastifyInstance) {
   // Public SaaS Plan Catalog
@@ -85,16 +99,69 @@ export async function billingRoutes(app: FastifyInstance) {
       if (!parsed.success) {
         return reply.status(400).send({ error: 'ValidationError', message: parsed.error.issues.map((i) => i.message).join('; ') });
       }
-      const res = await billingCreditService.changeTenantPlan({
-        tenantId: request.tenant!.id,
-        planSlug: parsed.data.planSlug,
-        billingInterval: parsed.data.billingInterval,
-        actorId: request.authUser!.id,
-        actorRole: request.authUser!.role,
-        correlationId: request.correlationId,
-      });
-      return okResponse(res, request.correlationId);
+      const tenantId = request.tenant!.id;
+      const plan = (await billingCreditService.listPlans(false)).find((p) => p.slug === parsed.data.planSlug);
+      if (!plan) return reply.status(404).send({ error: 'NotFound', message: 'That plan is not available.' });
+
+      // With a payment gateway on, a paid plan is only granted after the gateway confirms the money.
+      const paid = (parsed.data.billingInterval === 'ANNUAL' ? plan.annualPrice : plan.monthlyPrice) > 0;
+      if (paid && paymentService.checkoutEnabled()) {
+        try {
+          const checkout = await paymentService.startPlanCheckout({
+            tenantId,
+            planSlug: plan.slug,
+            billingInterval: parsed.data.billingInterval,
+            actorId: request.authUser!.id,
+            actorEmail: request.authUser!.email,
+            actorName: request.authUser!.name || request.authUser!.email,
+            correlationId: request.correlationId,
+          });
+          if (checkout.mode === 'paid') {
+            // Same shape as a direct switch, so existing callers keep working.
+            const invoice = billingCreditService.getInvoices(tenantId).find((i) => i.invoiceNo === checkout.invoiceNo);
+            return okResponse(
+              { ...checkout, subscription: db.getSubscription(tenantId), plan, credits: await billingCreditService.getCreditBalance(tenantId), invoice },
+              request.correlationId
+            );
+          }
+          return okResponse(checkout, request.correlationId);
+        } catch (err) {
+          if (err instanceof CheckoutError) return reply.status(err.status).send({ error: 'CheckoutError', message: err.message });
+          throw err;
+        }
+      }
+
+      // Manual billing mode, or a free plan: switch directly, as before.
+      try {
+        const res = await billingCreditService.changeTenantPlan({
+          tenantId,
+          planSlug: plan.slug,
+          billingInterval: parsed.data.billingInterval,
+          actorId: request.authUser!.id,
+          actorRole: request.authUser!.role,
+          correlationId: request.correlationId,
+        });
+        return okResponse({ mode: 'direct', ...res }, request.correlationId);
+      } catch (err) {
+        return planErrorReply(reply, err);
+      }
     }
+  );
+
+  // Brand: is online payment available? The billing page uses this to choose its wording.
+  app.get(
+    '/api/v1/brand/billing/payment-status',
+    { preHandler: [authenticateToken, tenantScopeGuard, requirePermission('brand:billing', 'manage')] },
+    async (request: FastifyRequest) =>
+      okResponse(
+        {
+          // onlinePayment: a real gateway sends the brand to its page. simulated: "Pay" is accepted at once.
+          onlinePayment: paymentService.gatewayEnabled(),
+          simulated: paymentService.simulated(),
+          hasPaid: await paymentService.hasPaid(request.tenant!.id),
+        },
+        request.correlationId
+      )
   );
 
   // Admin: Plans CRUD
@@ -115,13 +182,32 @@ export async function billingRoutes(app: FastifyInstance) {
       if (!parsed.success) {
         return reply.status(400).send({ error: 'ValidationError', message: parsed.error.issues.map((i) => i.message).join('; ') });
       }
-      const plan = await billingCreditService.upsertPlan(
-        parsed.data,
-        request.authUser!.id,
-        request.authUser!.role,
-        request.correlationId
-      );
-      return reply.status(201).send(okResponse({ plan }, request.correlationId));
+      const slug = parsed.data.slug;
+      try {
+        const plan = await billingCreditService.upsertPlan(
+          { ...parsed.data, id: parsed.data.id || `plan_${slug.toLowerCase()}`, slug } as any,
+          request.authUser!.id,
+          request.authUser!.role,
+          request.correlationId
+        );
+        return reply.status(201).send(okResponse({ plan }, request.correlationId));
+      } catch (err) {
+        return planErrorReply(reply, err);
+      }
+    }
+  );
+
+  app.delete(
+    '/api/v1/admin/plans/:id',
+    { preHandler: [authenticateToken, requirePermission('plans', 'write')] },
+    async (request: FastifyRequest, reply: FastifyReply) => {
+      const { id } = request.params as { id: string };
+      try {
+        await billingCreditService.deletePlan(id, request.authUser!.id, request.authUser!.role, request.correlationId);
+        return okResponse({ deleted: id }, request.correlationId);
+      } catch (err) {
+        return planErrorReply(reply, err);
+      }
     }
   );
 
@@ -156,15 +242,19 @@ export async function billingRoutes(app: FastifyInstance) {
       if (!db.getTenantById(tenantId)) {
         return reply.status(404).send({ error: 'NotFound', message: 'Tenant not found.' });
       }
-      const res = await billingCreditService.changeTenantPlan({
-        tenantId,
-        planSlug: parsed.data.planSlug,
-        billingInterval: parsed.data.billingInterval,
-        actorId: request.authUser!.id,
-        actorRole: request.authUser!.role,
-        correlationId: request.correlationId,
-      });
-      return okResponse(res, request.correlationId);
+      try {
+        const res = await billingCreditService.changeTenantPlan({
+          tenantId,
+          planSlug: parsed.data.planSlug,
+          billingInterval: parsed.data.billingInterval,
+          actorId: request.authUser!.id,
+          actorRole: request.authUser!.role,
+          correlationId: request.correlationId,
+        });
+        return okResponse(res, request.correlationId);
+      } catch (err) {
+        return planErrorReply(reply, err);
+      }
     }
   );
 
