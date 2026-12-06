@@ -52,6 +52,7 @@ import { adminInfrastructureRoutes } from './routes/admin/infrastructure.routes.
 import { adminControlPlaneRoutes } from './routes/admin/control_plane.routes.js';
 import { sessionRbacRoutes } from './routes/auth/session_rbac.routes.js';
 import { billingRoutes } from './routes/billing/billing.routes.js';
+import { paymentRoutes } from './routes/billing/payment.routes.js';
 
 export type AppDomain = 'brand' | 'marketplace' | 'admin' | 'all';
 
@@ -183,6 +184,7 @@ export function createApp(domain: AppDomain = 'all'): FastifyInstance {
   app.register(storageRoutes);
   app.register(sessionRbacRoutes);
   app.register(billingRoutes);
+  app.register(paymentRoutes);
 
   // Mount Domain Routes
   if (domain === 'brand' || domain === 'all') {
